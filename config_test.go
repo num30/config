@@ -612,3 +612,18 @@ func Test_EnvVarPrefixSeparator(t *testing.T) {
 		assert.Equal(t, "", c.Db.Host)
 	})
 }
+
+type uint64UsageConf struct {
+	Size uint64 `usage:"size in bytes"`
+}
+
+// the usage tag used to be passed as the flag shorthand, which panics when longer than one char
+func Test_Uint64WithUsageTag(t *testing.T) {
+	resetFlags()
+	os.Args = []string{"app", "--size", "42"}
+	c := &uint64UsageConf{}
+	assert.NotPanics(t, func() {
+		assert.NoError(t, NewConfReader("nofile").WithSearchDirs(t.TempDir()).Read(c))
+	})
+	assert.Equal(t, uint64(42), c.Size)
+}
