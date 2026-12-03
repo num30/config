@@ -44,6 +44,8 @@ type ConfReader struct {
 	envVarPrefix string
 	Verbose      bool
 	configStruct any
+	// command line args captured by Read, reused when the config is reloaded by Watch
+	args []string
 }
 
 // NewConfReader creates new instance of ConfReader
@@ -58,6 +60,11 @@ func NewConfReader(configName string) *ConfReader {
 
 // Read reads config from config file, env vars or flags.
 func (c *ConfReader) Read(configStruct interface{}) error {
+	// copy os.Args so that reloads do not read the global (which may change) from another goroutine
+	return c.read(configStruct, append([]string(nil), os.Args...))
+}
+
+func (c *ConfReader) read(configStruct interface{}, args []string) error {
 	// validate the input struct
 	rval := reflect.ValueOf(configStruct)
 	if configStruct == nil || rval == reflect.Zero(rval.Type()) {
@@ -96,9 +103,7 @@ func (c *ConfReader) Read(configStruct interface{}) error {
 	c.viper.SetEnvPrefix(c.envVarPrefix)
 
 	// Bind flags
-	if err := c.flagsBinding(configStruct); err != nil {
-		return err
-	}
+	c.flagsBinding(configStruct, args)
 
 	err := c.viper.Unmarshal(configStruct)
 	if err != nil {
@@ -108,25 +113,20 @@ func (c *ConfReader) Read(configStruct interface{}) error {
 	// validate struct
 	err = validator.New().Struct(configStruct)
 	if err != nil {
-		validationErrors := err.(validator.ValidationErrors)
-		if len(validationErrors) > 0 {
-			if err != nil {
-				return errors.Wrap(err, "validation error")
-			}
-		}
-		return err
+		return errors.Wrap(err, "validation error")
 	}
 
 	c.configStruct = configStruct
+	c.args = args
 	return nil
 }
 
-func (c *ConfReader) flagsBinding(conf interface{}) error {
+func (c *ConfReader) flagsBinding(conf interface{}, args []string) {
 	t := reflect.TypeOf(conf)
 	tagsInfo := map[string]*flagInfo{}
 	tagsInfo = c.dumpStruct(t, "", tagsInfo)
 
-	var flags = pflag.NewFlagSet(os.Args[0], pflag.ExitOnError)
+	var flags = pflag.NewFlagSet(args[0], pflag.ExitOnError)
 
 	for _, v := range tagsInfo {
 		switch v.Type.Kind() {
@@ -185,29 +185,21 @@ func (c *ConfReader) flagsBinding(conf interface{}) error {
 		}
 
 		if v.EnvVar != "" {
-			err := c.viper.BindEnv(v.Name, v.EnvVar)
-			if err != nil {
-				return err
-			}
+			// BindEnv only fails when called without arguments, and we always pass two
+			_ = c.viper.BindEnv(v.Name, v.EnvVar)
 		}
 	}
 
-	err := flags.Parse(os.Args[1:])
-	// we use pflag.ExitOnError so we should not get error here
-	// but just in case I'll keep it
-	if err != nil {
-		return errors.Wrap(err, "failed to parse flags")
-	}
+	// with pflag.ExitOnError, Parse exits the process on error instead of returning it
+	_ = flags.Parse(args[1:])
 	for k, v := range tagsInfo {
 		f := flags.Lookup(v.Name)
 		if f != nil && f.Changed {
 			if v.Type.Kind() == reflect.Slice {
 				// byte array should be in base64
 				if v.Type.String() == "[]uint8" {
-					b, err := base64.StdEncoding.DecodeString(f.Value.String())
-					if err != nil {
-						return errors.Wrap(err, "failed to decode base64 value for flag: "+v.Name)
-					}
+					// the flag value was already decoded by pflag and String() re-encodes it, so this cannot fail
+					b, _ := base64.StdEncoding.DecodeString(f.Value.String())
 					c.viper.Set(k, b)
 				} else {
 					c.viper.Set(k, f.Value.(pflag.SliceValue).GetSlice())
@@ -219,8 +211,6 @@ func (c *ConfReader) flagsBinding(conf interface{}) error {
 		}
 
 	}
-
-	return nil
 }
 
 type flagInfo struct {
@@ -313,12 +303,13 @@ func (c *ConfReader) Watch() *sync.RWMutex {
 		panic("ConfReader: config struct is not set. Call Read before Watch")
 	}
 	rwmutex := &sync.RWMutex{}
+	configStruct, args := c.configStruct, c.args
 
 	c.viper.WatchConfig()
 	c.viper.OnConfigChange(func(e fsnotify.Event) {
 		rwmutex.Lock()
 		defer rwmutex.Unlock()
-		err := c.Read(c.configStruct)
+		err := c.read(configStruct, args)
 		if err != nil {
 			log.Printf("failed to reload config: %s\n", err)
 		}
