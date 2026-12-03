@@ -194,10 +194,7 @@ func Test_WatchWithFile(t *testing.T) {
 	t.Run("configStructLock", func(t *testing.T) {
 		mutex.RLock()
 		err = os.WriteFile("testdata/tmp/changing_file.json", []byte(`{"verbose":"true"}`), 0644)
-		if err != nil {
-			mutex.RUnlock()
-			t.Fatal(err)
-		}
+		assert.NoError(t, err)
 
 		// reload is blocked while we hold the read lock
 		time.Sleep(100 * time.Millisecond)
