@@ -172,16 +172,9 @@ func Test_WatchWithFile(t *testing.T) {
 		defer mutex.RUnlock()
 		return nc.Verbose
 	}
-	// polls until verbose has the wanted value (the reload runs in another goroutine)
+	// the reload runs in another goroutine, so poll
 	waitVerbose := func(want bool) bool {
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			if verbose() == want {
-				return true
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		return verbose() == want
+		return assert.Eventually(t, func() bool { return verbose() == want }, 3*time.Second, 10*time.Millisecond)
 	}
 
 	t.Run("configChanges", func(t *testing.T) {
