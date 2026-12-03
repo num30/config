@@ -182,6 +182,11 @@ func (c *ConfReader) flagsBinding(conf interface{}) error {
 			case "[]uint8":
 				flags.BytesBase64(v.Name, []byte{}, "byte array in base64")
 			}
+
+		case reflect.Map:
+			if v.Type.String() == "map[string]string" {
+				flags.StringToString(v.Name, nil, v.Usage)
+			}
 		}
 
 		if v.EnvVar != "" {
@@ -200,6 +205,16 @@ func (c *ConfReader) flagsBinding(conf interface{}) error {
 	}
 	for k, v := range tagsInfo {
 		f := flags.Lookup(v.Name)
+		if v.Type.String() == "map[string]string" {
+			m, err := c.readMap(flags, k, v)
+			if err != nil {
+				return err
+			}
+			if m != nil {
+				c.viper.Set(k, m)
+			}
+			continue
+		}
 		if f != nil && f.Changed {
 			if v.Type.Kind() == reflect.Slice {
 				// byte array should be in base64
@@ -221,6 +236,36 @@ func (c *ConfReader) flagsBinding(conf interface{}) error {
 	}
 
 	return nil
+}
+
+// readMap reads a map[string]string from a flag (--name a=1,b=2) or from an env var (NAME="a:1,b:2").
+// The flag has precedence. It returns nil if neither is set.
+func (c *ConfReader) readMap(flags *pflag.FlagSet, key string, v *flagInfo) (map[string]string, error) {
+	if f := flags.Lookup(v.Name); f != nil && f.Changed {
+		m, err := flags.GetStringToString(v.Name)
+		return m, errors.Wrap(err, "failed to read flag: "+v.Name)
+	}
+
+	envName := v.EnvVar
+	if envName == "" {
+		envName = strings.ToUpper(strings.ReplaceAll(key, ".", "_"))
+		if c.envVarPrefix != "" {
+			envName = strings.ToUpper(c.envVarPrefix) + "_" + envName
+		}
+	}
+	val := os.Getenv(envName)
+	if val == "" {
+		return nil, nil
+	}
+	m := map[string]string{}
+	for _, pair := range strings.Split(val, ",") {
+		k, mv, ok := strings.Cut(pair, ":")
+		if !ok || strings.TrimSpace(k) == "" {
+			return nil, errors.Errorf("invalid value for env var %s: %q, expected key:value pairs separated by comma", envName, pair)
+		}
+		m[strings.TrimSpace(k)] = strings.TrimSpace(mv)
+	}
+	return m, nil
 }
 
 type flagInfo struct {
