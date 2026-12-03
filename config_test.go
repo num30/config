@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/base64"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -446,6 +447,168 @@ func Test_InputStructErrors(t *testing.T) {
 	})
 }
 
-func Test_ErrorHandling(t *testing.T) {
+func Test_HomeDirError(t *testing.T) {
+	resetFlags()
+	t.Setenv("HOME", "")
+	err := NewConfReader("myapp").Read(&FullConfig{})
+	assert.Error(t, err)
+}
 
+type ifaceConf struct {
+	Name  string `usage:"the name" envvar:"IFACE_NAME" default:"x"`
+	Extra any
+	Ptr   *dmSibling
+	Sq    *dmSibling `mapstructure:",squash"`
+}
+
+func Test_dumpStructExtra(t *testing.T) {
+	t.Run("interfaceFieldSkippedAndTagsCopied", func(t *testing.T) {
+		m := map[string]*flagInfo{}
+		c := &ConfReader{}
+		c.dumpStruct(reflect.TypeOf(ifaceConf{}), "", m)
+
+		assert.NotContains(t, m, "extra")
+		if assert.NotNil(t, m["name"]) {
+			assert.Equal(t, "the name", m["name"].Usage)
+			assert.Equal(t, "IFACE_NAME", m["name"].EnvVar)
+			assert.Equal(t, "x", m["name"].DefaultVal)
+		}
+		// squashed pointer-to-struct: fields appear without the parent path
+		assert.NotNil(t, m["id"])
+		assert.NotNil(t, m["ptr.id"])
+	})
+
+	t.Run("topLevelInterface", func(t *testing.T) {
+		m := map[string]*flagInfo{}
+		c := &ConfReader{Verbose: true}
+		var i any
+		c.dumpStruct(reflect.TypeOf(&i).Elem(), "", m)
+		assert.Empty(t, m)
+	})
+}
+
+// waitFor polls until cond is true or the timeout passes.
+func waitFor(cond func() bool) bool {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return cond()
+}
+
+func Test_WatchReloadError(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "reload.json")
+	assert.NoError(t, os.WriteFile(file, []byte(`{"verbose":true}`), 0644))
+
+	nc := &FullConfig{}
+	r := NewConfReader("reload").WithSearchDirs(dir)
+	if !assert.NoError(t, r.Read(nc)) {
+		return
+	}
+	mutex := r.Watch()
+
+	// malformed content: reload fails, old values must stay
+	assert.NoError(t, os.WriteFile(file, []byte(`{"verbose": [`), 0644))
+	time.Sleep(300 * time.Millisecond)
+	mutex.RLock()
+	assert.True(t, nc.Verbose)
+	mutex.RUnlock()
+
+	// a later valid change is still picked up
+	assert.NoError(t, os.WriteFile(file, []byte(`{"verbose":false}`), 0644))
+	assert.True(t, waitFor(func() bool {
+		mutex.RLock()
+		defer mutex.RUnlock()
+		return !nc.Verbose
+	}))
+}
+
+type precConf struct {
+	Val string `envvar:"PREC_VAL" default:"fromDefault"`
+}
+
+func Test_FlagPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	assert.NoError(t, os.WriteFile(filepath.Join(dir, "prec.yaml"), []byte("val: fromFile\n"), 0644))
+
+	read := func(args ...string) string {
+		resetFlags()
+		os.Args = append([]string{"app"}, args...)
+		c := &precConf{}
+		assert.NoError(t, NewConfReader("prec").WithSearchDirs(dir).Read(c))
+		return c.Val
+	}
+
+	t.Run("flagBeatsEnv", func(t *testing.T) {
+		t.Setenv("PREC_VAL", "fromEnv")
+		assert.Equal(t, "fromFlag", read("--val", "fromFlag"))
+	})
+	t.Run("envBeatsFile", func(t *testing.T) {
+		t.Setenv("PREC_VAL", "fromEnv")
+		assert.Equal(t, "fromEnv", read())
+	})
+	t.Run("fileBeatsDefault", func(t *testing.T) {
+		assert.Equal(t, "fromFile", read())
+	})
+	t.Run("defaultOnly", func(t *testing.T) {
+		resetFlags()
+		c := &precConf{}
+		assert.NoError(t, NewConfReader("prec").WithSearchDirs(t.TempDir()).Read(c))
+		assert.Equal(t, "fromDefault", c.Val)
+	})
+}
+
+type usageConf struct {
+	Name string `usage:"name of thing" default:"dflt"`
+}
+
+func Test_FlagsUsageAndDefault(t *testing.T) {
+	resetFlags()
+	m := map[string]*flagInfo{}
+	(&ConfReader{}).dumpStruct(reflect.TypeOf(&usageConf{}), "", m)
+	if assert.NotNil(t, m["name"]) {
+		assert.Equal(t, "name of thing", m["name"].Usage)
+		assert.Equal(t, "dflt", m["name"].DefaultVal)
+	}
+
+	c := &usageConf{}
+	assert.NoError(t, NewConfReader("nofile").WithSearchDirs(t.TempDir()).Read(c))
+	assert.Equal(t, "dflt", c.Name)
+}
+
+func Test_ConfigFileNotFound(t *testing.T) {
+	resetFlags()
+	t.Setenv("APP_FROMENVVAR", "env")
+	nc := &FullConfig{}
+	err := NewConfReader("doesnotexist").WithSearchDirs(t.TempDir()).Read(nc)
+	if assert.NoError(t, err) {
+		assert.Equal(t, "env", nc.App.FromEnvVar)
+		assert.False(t, nc.Verbose)
+	}
+}
+
+type nestedPrefixConf struct {
+	Db struct{ Host string }
+}
+
+func Test_EnvVarPrefixSeparator(t *testing.T) {
+	t.Run("prefixAddsUnderscore", func(t *testing.T) {
+		resetFlags()
+		t.Setenv("PFX_DB_HOST", "h1")
+		c := &nestedPrefixConf{}
+		assert.NoError(t, NewConfReader("nofile").WithSearchDirs(t.TempDir()).WithPrefix("PFX").Read(c))
+		assert.Equal(t, "h1", c.Db.Host)
+	})
+	t.Run("withoutUnderscoreIgnored", func(t *testing.T) {
+		resetFlags()
+		t.Setenv("PFXDB_HOST", "h2")
+		c := &nestedPrefixConf{}
+		assert.NoError(t, NewConfReader("nofile").WithSearchDirs(t.TempDir()).WithPrefix("PFX").Read(c))
+		assert.Equal(t, "", c.Db.Host)
+	})
 }
