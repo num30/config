@@ -103,9 +103,7 @@ func (c *ConfReader) read(configStruct interface{}, args []string) error {
 	c.viper.SetEnvPrefix(c.envVarPrefix)
 
 	// Bind flags
-	if err := c.flagsBinding(configStruct, args); err != nil {
-		return err
-	}
+	c.flagsBinding(configStruct, args)
 
 	err := c.viper.Unmarshal(configStruct)
 	if err != nil {
@@ -115,13 +113,7 @@ func (c *ConfReader) read(configStruct interface{}, args []string) error {
 	// validate struct
 	err = validator.New().Struct(configStruct)
 	if err != nil {
-		validationErrors := err.(validator.ValidationErrors)
-		if len(validationErrors) > 0 {
-			if err != nil {
-				return errors.Wrap(err, "validation error")
-			}
-		}
-		return err
+		return errors.Wrap(err, "validation error")
 	}
 
 	c.configStruct = configStruct
@@ -129,7 +121,7 @@ func (c *ConfReader) read(configStruct interface{}, args []string) error {
 	return nil
 }
 
-func (c *ConfReader) flagsBinding(conf interface{}, args []string) error {
+func (c *ConfReader) flagsBinding(conf interface{}, args []string) {
 	t := reflect.TypeOf(conf)
 	tagsInfo := map[string]*flagInfo{}
 	tagsInfo = c.dumpStruct(t, "", tagsInfo)
@@ -193,29 +185,21 @@ func (c *ConfReader) flagsBinding(conf interface{}, args []string) error {
 		}
 
 		if v.EnvVar != "" {
-			err := c.viper.BindEnv(v.Name, v.EnvVar)
-			if err != nil {
-				return err
-			}
+			// BindEnv only fails when called without arguments, and we always pass two
+			_ = c.viper.BindEnv(v.Name, v.EnvVar)
 		}
 	}
 
-	err := flags.Parse(args[1:])
-	// we use pflag.ExitOnError so we should not get error here
-	// but just in case I'll keep it
-	if err != nil {
-		return errors.Wrap(err, "failed to parse flags")
-	}
+	// with pflag.ExitOnError, Parse exits the process on error instead of returning it
+	_ = flags.Parse(args[1:])
 	for k, v := range tagsInfo {
 		f := flags.Lookup(v.Name)
 		if f != nil && f.Changed {
 			if v.Type.Kind() == reflect.Slice {
 				// byte array should be in base64
 				if v.Type.String() == "[]uint8" {
-					b, err := base64.StdEncoding.DecodeString(f.Value.String())
-					if err != nil {
-						return errors.Wrap(err, "failed to decode base64 value for flag: "+v.Name)
-					}
+					// the flag value was already decoded by pflag and String() re-encodes it, so this cannot fail
+					b, _ := base64.StdEncoding.DecodeString(f.Value.String())
 					c.viper.Set(k, b)
 				} else {
 					c.viper.Set(k, f.Value.(pflag.SliceValue).GetSlice())
@@ -227,8 +211,6 @@ func (c *ConfReader) flagsBinding(conf interface{}, args []string) error {
 		}
 
 	}
-
-	return nil
 }
 
 type flagInfo struct {
