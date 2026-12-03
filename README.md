@@ -122,6 +122,67 @@ type Config struct {
 You can set the flag by calling `myapp --debug`
 
 
+## Cobra Flag Binding :cobra:
+
+If your CLI already declares its flags with [cobra](https://github.com/spf13/cobra), `cobrabind` fills the flags the user did not set from environment variables and a YAML config file.
+
+``` go
+package main
+
+import (
+	"time"
+
+	"github.com/num30/config/cobrabind"
+	"github.com/spf13/cobra"
+)
+
+func main() {
+	var configPath string
+
+	root := &cobra.Command{
+		Use: "myapp",
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			reader := cobrabind.New().
+				WithPrefix("MYAPP").
+				WithConfigFile("myconf.yaml")
+			if cmd.Flags().Changed("config") {
+				reader.WithRequiredConfigFile(configPath)
+			}
+			return reader.Read(cmd)
+		},
+	}
+	root.PersistentFlags().StringVar(&configPath, "config", "", "config file")
+	root.PersistentFlags().String("token", "", "API token")
+
+	serve := &cobra.Command{Use: "serve", RunE: runServe}
+	serve.Flags().Int("port", 8080, "listen port")
+	serve.Flags().Duration("timeout", 5*time.Minute, "request timeout")
+	root.AddCommand(serve)
+
+	cobrabind.EnvAliases(root.PersistentFlags(), "token", "MYAPP_API_TOKEN")
+	cobrabind.NoFile(root.PersistentFlags(), "token", "set $MYAPP_TOKEN instead")
+
+	_ = root.Execute()
+}
+```
+
+When you want to change the port of the `serve` command, you can do it in 3 ways:
+1. create config `myconf.yaml` file
+``` yaml
+serve:
+  port: 9090
+  timeout: 10m
+```
+2. set environment variable. Like `MYAPP_SERVE_PORT=9090`
+3. set command line argument. Like `myapp serve --port=9090`
+
+`cobrabind.ConfReader` merges values in the same order:
+1. File
+2. Environment variables
+3. Command line arguments
+
+Environment variable names are `<PREFIX>_<COMMAND>[_<SUBCOMMAND>]_<FLAG>` in uppercase with `-` replaced by `_` (for example `serve --timeout` reads `MYAPP_SERVE_TIMEOUT`). A subcommand also checks its parent command names up to the top-level command, and persistent root flags use `<PREFIX>_<FLAG>`. The YAML file mirrors the command tree with one section per command and root flags at the top level. Repeatable flags (`StringSlice`, `StringArray`, etc.) take a YAML list in the file and newline-separated values in an environment variable. The entire config file is validated against the command tree on every run so unknown commands or flags return an error immediately.
+
 ## Validations :underage:
 You can validate fields of you configuration struct by using `validate` tag. For example:
 
