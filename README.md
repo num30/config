@@ -150,6 +150,25 @@ For full list of validation tag refer to [validator](https://github.com/go-playg
     - config file
         `slice: [ "a", "b"]`
 
+- How to set values for `map[string]string`?
+    If we have struct like
+    ```
+    type MapConf struct {
+	    Labels map[string]string
+    }
+    ```
+    then we can set values in the following ways:
+    - environment variable
+        `export LABELS="a:1,b:2"`
+    - command line argument
+        `myapp --labels a=1,b=2`
+    - config file
+        ```
+        labels:
+          a: "1"
+          b: "2"
+        ```
+
     
 
 ##  Contributing :clap:

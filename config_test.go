@@ -612,3 +612,97 @@ func Test_EnvVarPrefixSeparator(t *testing.T) {
 		assert.Equal(t, "", c.Db.Host)
 	})
 }
+
+type MapConf struct {
+	TestMap map[string]string
+}
+
+func Test_Map(t *testing.T) {
+	t.Run("file", func(t *testing.T) {
+		resetFlags()
+		dir := t.TempDir()
+		assert.NoError(t, os.WriteFile(filepath.Join(dir, "mapconf.yaml"), []byte("testmap:\n  a: \"1\"\n  b: \"2\"\n"), 0o600))
+		cfg := MapConf{}
+		err := NewConfReader("mapconf").WithSearchDirs(dir).Read(&cfg)
+		if assert.NoError(t, err) {
+			assert.Equal(t, map[string]string{"a": "1", "b": "2"}, cfg.TestMap)
+		}
+	})
+
+	t.Run("envVar", func(t *testing.T) {
+		resetFlags()
+		t.Setenv("TESTMAP", "a:1,b:2")
+		cfg := MapConf{}
+		err := NewConfReader("mapconf").WithSearchDirs(t.TempDir()).Read(&cfg)
+		if assert.NoError(t, err) {
+			assert.Equal(t, map[string]string{"a": "1", "b": "2"}, cfg.TestMap)
+		}
+	})
+
+	t.Run("envVarOverridesFile", func(t *testing.T) {
+		resetFlags()
+		dir := t.TempDir()
+		assert.NoError(t, os.WriteFile(filepath.Join(dir, "mapconf.yaml"), []byte("testmap:\n  a: \"1\"\n"), 0o600))
+		t.Setenv("TESTMAP", "b:2")
+		cfg := MapConf{}
+		err := NewConfReader("mapconf").WithSearchDirs(dir).Read(&cfg)
+		if assert.NoError(t, err) {
+			assert.Equal(t, map[string]string{"b": "2"}, cfg.TestMap)
+		}
+	})
+
+	t.Run("envVarWithPrefixAndNesting", func(t *testing.T) {
+		resetFlags()
+		t.Setenv("MYAPP_DB_LABELS", " a : 1 ,b:x:y")
+		cfg := struct {
+			Db struct{ Labels map[string]string }
+		}{}
+		err := NewConfReader("mapconf").WithSearchDirs(t.TempDir()).WithPrefix("MYAPP").Read(&cfg)
+		if assert.NoError(t, err) {
+			assert.Equal(t, map[string]string{"a": "1", "b": "x:y"}, cfg.Db.Labels)
+		}
+	})
+
+	t.Run("envVarTag", func(t *testing.T) {
+		resetFlags()
+		t.Setenv("CUSTOM_MAP", "a:1")
+		cfg := struct {
+			Labels map[string]string `envvar:"CUSTOM_MAP"`
+		}{}
+		err := NewConfReader("mapconf").WithSearchDirs(t.TempDir()).Read(&cfg)
+		if assert.NoError(t, err) {
+			assert.Equal(t, map[string]string{"a": "1"}, cfg.Labels)
+		}
+	})
+
+	t.Run("envVarInvalid", func(t *testing.T) {
+		resetFlags()
+		t.Setenv("TESTMAP", "a=1")
+		cfg := MapConf{}
+		err := NewConfReader("mapconf").WithSearchDirs(t.TempDir()).Read(&cfg)
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "invalid value for env var TESTMAP")
+		}
+	})
+
+	t.Run("flagOverridesEnvVar", func(t *testing.T) {
+		resetFlags()
+		t.Setenv("TESTMAP", "a:1")
+		os.Args = []string{"myapp", "--testmap", "b=2"}
+		cfg := MapConf{}
+		err := NewConfReader("mapconf").WithSearchDirs(t.TempDir()).Read(&cfg)
+		if assert.NoError(t, err) {
+			assert.Equal(t, map[string]string{"b": "2"}, cfg.TestMap)
+		}
+	})
+
+	t.Run("flag", func(t *testing.T) {
+		resetFlags()
+		os.Args = []string{"myapp", "--testmap", "a=1,b=2"}
+		cfg := MapConf{}
+		err := NewConfReader("mapconf").WithSearchDirs(t.TempDir()).Read(&cfg)
+		if assert.NoError(t, err) {
+			assert.Equal(t, map[string]string{"a": "1", "b": "2"}, cfg.TestMap)
+		}
+	})
+}
