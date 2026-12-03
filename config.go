@@ -44,6 +44,8 @@ type ConfReader struct {
 	envVarPrefix string
 	Verbose      bool
 	configStruct any
+	// command line args captured by Read, reused when the config is reloaded by Watch
+	args []string
 }
 
 // NewConfReader creates new instance of ConfReader
@@ -58,6 +60,11 @@ func NewConfReader(configName string) *ConfReader {
 
 // Read reads config from config file, env vars or flags.
 func (c *ConfReader) Read(configStruct interface{}) error {
+	// copy os.Args so that reloads do not read the global (which may change) from another goroutine
+	return c.read(configStruct, append([]string(nil), os.Args...))
+}
+
+func (c *ConfReader) read(configStruct interface{}, args []string) error {
 	// validate the input struct
 	rval := reflect.ValueOf(configStruct)
 	if configStruct == nil || rval == reflect.Zero(rval.Type()) {
@@ -96,7 +103,7 @@ func (c *ConfReader) Read(configStruct interface{}) error {
 	c.viper.SetEnvPrefix(c.envVarPrefix)
 
 	// Bind flags
-	if err := c.flagsBinding(configStruct); err != nil {
+	if err := c.flagsBinding(configStruct, args); err != nil {
 		return err
 	}
 
@@ -118,15 +125,16 @@ func (c *ConfReader) Read(configStruct interface{}) error {
 	}
 
 	c.configStruct = configStruct
+	c.args = args
 	return nil
 }
 
-func (c *ConfReader) flagsBinding(conf interface{}) error {
+func (c *ConfReader) flagsBinding(conf interface{}, args []string) error {
 	t := reflect.TypeOf(conf)
 	tagsInfo := map[string]*flagInfo{}
 	tagsInfo = c.dumpStruct(t, "", tagsInfo)
 
-	var flags = pflag.NewFlagSet(os.Args[0], pflag.ExitOnError)
+	var flags = pflag.NewFlagSet(args[0], pflag.ExitOnError)
 
 	for _, v := range tagsInfo {
 		switch v.Type.Kind() {
@@ -192,7 +200,7 @@ func (c *ConfReader) flagsBinding(conf interface{}) error {
 		}
 	}
 
-	err := flags.Parse(os.Args[1:])
+	err := flags.Parse(args[1:])
 	// we use pflag.ExitOnError so we should not get error here
 	// but just in case I'll keep it
 	if err != nil {
@@ -313,12 +321,13 @@ func (c *ConfReader) Watch() *sync.RWMutex {
 		panic("ConfReader: config struct is not set. Call Read before Watch")
 	}
 	rwmutex := &sync.RWMutex{}
+	configStruct, args := c.configStruct, c.args
 
 	c.viper.WatchConfig()
 	c.viper.OnConfigChange(func(e fsnotify.Event) {
 		rwmutex.Lock()
 		defer rwmutex.Unlock()
-		err := c.Read(c.configStruct)
+		err := c.read(configStruct, args)
 		if err != nil {
 			log.Printf("failed to reload config: %s\n", err)
 		}

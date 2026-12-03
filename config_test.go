@@ -167,11 +167,27 @@ func Test_WatchWithFile(t *testing.T) {
 	}
 	mutex := confReader.Watch()
 
+	verbose := func() bool {
+		mutex.RLock()
+		defer mutex.RUnlock()
+		return nc.Verbose
+	}
+	// polls until verbose has the wanted value (the reload runs in another goroutine)
+	waitVerbose := func(want bool) bool {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if verbose() == want {
+				return true
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return verbose() == want
+	}
+
 	t.Run("configChanges", func(t *testing.T) {
 		err = os.WriteFile("testdata/tmp/changing_file.json", []byte(`{"verbose":"false"}`), 0644)
 		if assert.NoError(t, err) {
-			time.Sleep(10 * time.Millisecond)
-			assert.Equal(t, false, nc.Verbose)
+			assert.True(t, waitVerbose(false))
 		}
 	})
 
@@ -179,15 +195,16 @@ func Test_WatchWithFile(t *testing.T) {
 		mutex.RLock()
 		err = os.WriteFile("testdata/tmp/changing_file.json", []byte(`{"verbose":"true"}`), 0644)
 		if err != nil {
+			mutex.RUnlock()
 			t.Fatal(err)
 		}
 
-		//time.Sleep(time.Second)
+		// reload is blocked while we hold the read lock
+		time.Sleep(100 * time.Millisecond)
 		assert.Equal(t, false, nc.Verbose)
 
 		mutex.RUnlock()
-		time.Sleep(10 * time.Millisecond)
-		assert.Equal(t, true, nc.Verbose)
+		assert.True(t, waitVerbose(true))
 	})
 
 	t.Run("doesNotFilaIfFileDeleted", func(t *testing.T) {
@@ -195,8 +212,8 @@ func Test_WatchWithFile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(10 * time.Millisecond)
-		assert.Equal(t, true, nc.Verbose)
+		time.Sleep(100 * time.Millisecond)
+		assert.True(t, verbose())
 	})
 
 }
