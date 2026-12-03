@@ -167,7 +167,7 @@ func (c *ConfReader) flagsBinding(conf interface{}) error {
 			flags.Uint(v.Name, 0, v.Usage)
 
 		case reflect.Uint64:
-			flags.Uint64P(v.Name, v.Usage, 0, v.Usage)
+			flags.Uint64(v.Name, 0, v.Usage)
 
 		case reflect.Uint8:
 			flags.Uint8(v.Name, 0, v.Usage)
