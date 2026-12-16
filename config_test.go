@@ -44,14 +44,9 @@ func Test_ConfigReader(t *testing.T) {
 
 	os.Args = []string{"get", "--id", "10", "--verbose", "--app.overriddenbyarg", fromArgVal}
 
-	os.Setenv("APP_FROMENVVAR", valFromVar)
-	defer os.Unsetenv("APP_FROMENVVAR")
-
-	os.Setenv("APP_OVERRIDDENBYEVNVAR", overriddenVar)
-	defer os.Unsetenv("APP_OVERRIDDENBYEVNVAR")
-
-	os.Setenv("CUSTOM_ENV_VAR", "valFromEnvVar")
-	defer os.Unsetenv("CUSTOM_ENV_VAR")
+	t.Setenv("APP_FROMENVVAR", valFromVar)
+	t.Setenv("APP_OVERRIDDENBYEVNVAR", overriddenVar)
+	t.Setenv("CUSTOM_ENV_VAR", "valFromEnvVar")
 
 	// act
 	err := confReader.Read(nc)
@@ -104,7 +99,7 @@ func Test_EnvVarsNoPrefix(t *testing.T) {
 		resetFlags()
 		nc := &FullConfig{}
 		confReader := NewConfReader("myapp")
-		os.Setenv("APP_FROMENVVAR", "valFromEnvVar")
+		t.Setenv("APP_FROMENVVAR", "valFromEnvVar")
 
 		err := confReader.Read(nc)
 		if assert.NoError(t, err) {
@@ -118,8 +113,9 @@ func Test_EnvVarsWithPrefix(t *testing.T) {
 	resetFlags()
 	nc := &FullConfig{}
 	confReader := NewConfReader("myapp").WithPrefix("MYAPP")
-	os.Setenv("MYAPP_APP_FROMENVVAR", "valFromEnvVar")
-	defer os.Unsetenv("APP_FROMENVVAR")
+	// the old cleanup here unset the wrong var (APP_FROMENVVAR instead of MYAPP_APP_FROMENVVAR),
+	// leaking MYAPP_APP_FROMENVVAR between tests
+	t.Setenv("MYAPP_APP_FROMENVVAR", "valFromEnvVar")
 
 	err := confReader.Read(nc)
 	if assert.NoError(t, err) {
@@ -272,9 +268,8 @@ func Test_Validation(t *testing.T) {
 	})
 
 	t.Run("passes", func(t *testing.T) {
-		resetFlags()
-		os.Setenv("HOST", "localhost")
-		defer os.Unsetenv("HOST")
+				resetFlags()
+		t.Setenv("HOST", "localhost")
 		err := reader.Read(cf)
 		if assert.NoError(t, err) {
 			assert.Equal(t, "localhost", cf.Host)
@@ -378,9 +373,8 @@ func Test_Slice(t *testing.T) {
 	resetFlags()
 
 	t.Run("envVar", func(t *testing.T) {
+		t.Setenv("SLICE", "a,b,c")
 		cfg := SliceConf{}
-		os.Setenv("SLICE", "a,b,c")
-		defer os.Unsetenv("SLICE")
 		reader := NewConfReader("slice")
 		err := reader.Read(&cfg)
 		if assert.NoError(t, err) {
@@ -633,4 +627,307 @@ func Test_Uint64WithUsageTag(t *testing.T) {
 		assert.NoError(t, NewConfReader("nofile").WithSearchDirs(t.TempDir()).Read(c))
 	})
 	assert.Equal(t, uint64(42), c.Size)
+}
+
+// regression test for the data race between Watch reloads and os.Args (#25):
+// the reload must use the args snapshot taken at Read time, not the live global
+func Test_WatchReloadUsesArgsSnapshot(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "argsnap.json")
+	assert.NoError(t, os.WriteFile(file, []byte(`{"flagval":"fromFileFlag","fileval":"v1"}`), 0644))
+
+	type snapConf struct {
+		FlagVal string
+		FileVal string
+	}
+
+	os.Args = []string{"app", "--flagval", "fromFlag"}
+	c := &snapConf{}
+	r := NewConfReader("argsnap").WithSearchDirs(dir)
+	assert.NoError(t, r.Read(c))
+	assert.Equal(t, "fromFlag", c.FlagVal)
+
+	// mutate the global args after Read; the reload below must not see this
+	os.Args = []string{"app", "--unrelated", "value"}
+
+	mutex := r.Watch()
+	assert.NoError(t, os.WriteFile(file, []byte(`{"flagval":"stillFromFile","fileval":"v2"}`), 0644))
+
+	// FileVal==v2 proves the reload ran; FlagVal==fromFlag proves it kept the Read-time flag value
+	assert.True(t, waitFor(func() bool {
+		mutex.RLock()
+		defer mutex.RUnlock()
+		return c.FileVal == "v2" && c.FlagVal == "fromFlag"
+	}), "reload must use the args snapshot from Read, keeping the flag value")
+}
+
+func Test_WatchReloadPicksUpEnvVarChange(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "envreload.json")
+	assert.NoError(t, os.WriteFile(file, []byte(`{"val":"fromFile"}`), 0644))
+
+	t.Setenv("VAL", "old")
+	c := &struct{ Val string }{}
+	r := NewConfReader("envreload").WithSearchDirs(dir)
+	assert.NoError(t, r.Read(c))
+	assert.Equal(t, "old", c.Val)
+
+	// change the env var after Read; the file-triggered reload re-runs env binding
+	t.Setenv("VAL", "new")
+
+	mutex := r.Watch()
+	assert.NoError(t, os.WriteFile(file, []byte(`{"val":"fromFile2"}`), 0644))
+	assert.True(t, waitFor(func() bool {
+		mutex.RLock()
+		defer mutex.RUnlock()
+		return c.Val == "new"
+	}), "reload must re-run env binding and pick up the new value")
+}
+
+func Test_SkippedFieldKinds(t *testing.T) {
+	type skippedKindsConf struct {
+		Ch   chan int
+		Fn   func()
+		Map  map[string]string
+		Name string
+	}
+
+	t.Run("dumpStructSkipsChanAndFunc", func(t *testing.T) {
+		m := map[string]*flagInfo{}
+		(&ConfReader{}).dumpStruct(reflect.TypeOf(skippedKindsConf{}), "", m)
+		assert.NotContains(t, m, "ch")
+		assert.NotContains(t, m, "fn")
+		// the map is registered (it is not in the skip list), but gets no flag
+		// because flagsBinding has no reflect.Map case
+		if assert.Contains(t, m, "map") {
+			assert.Equal(t, "map", m["map"].Name)
+			assert.Equal(t, "map[string]string", m["map"].Type.String())
+		}
+	})
+
+	t.Run("readLoadsMapFromFile", func(t *testing.T) {
+		resetFlags()
+		dir := t.TempDir()
+		assert.NoError(t, os.WriteFile(filepath.Join(dir, "skipped.json"), []byte(`{"map":{"a":"b"},"name":"n"}`), 0644))
+
+		c := &skippedKindsConf{}
+		r := NewConfReader("skipped").WithSearchDirs(dir)
+		assert.NotPanics(t, func() {
+			assert.NoError(t, r.Read(c))
+		})
+		assert.Equal(t, map[string]string{"a": "b"}, c.Map)
+		assert.Equal(t, "n", c.Name)
+	})
+}
+
+func Test_UnsupportedSliceType(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	// no --ints on the command line: []int has no flag binding and an unknown
+	// flag would hit pflag.ExitOnError and exit the test process
+	assert.NoError(t, os.WriteFile(filepath.Join(dir, "intslice.json"), []byte(`{"ints":[1,2,3]}`), 0644))
+
+	c := &struct {
+		Ints []int
+	}{}
+	r := NewConfReader("intslice").WithSearchDirs(dir)
+	assert.NoError(t, r.Read(c))
+	assert.Equal(t, []int{1, 2, 3}, c.Ints)
+}
+
+func Test_DoublePointerField(t *testing.T) {
+	type dpInner struct {
+		Id string
+	}
+	type dpOuter struct {
+		P **dpInner
+	}
+
+	m := map[string]*flagInfo{}
+	(&ConfReader{}).dumpStruct(reflect.TypeOf(dpOuter{}), "", m)
+
+	// Kind Ptr recurses through both pointer levels, so the inner fields appear
+	// flattened under the outer field path
+	assert.NotContains(t, m, "p")
+	if assert.Len(t, m, 1) {
+		if assert.NotNil(t, m["p.id"]) {
+			assert.Equal(t, "p.id", m["p.id"].Name)
+			assert.Equal(t, "string", m["p.id"].Type.String())
+		}
+	}
+}
+
+func Test_NestedFlagOverrideEndToEnd(t *testing.T) {
+	resetFlags()
+	type nestedFlagConf struct {
+		App struct {
+			Id string `flag:"customname"`
+		}
+	}
+
+	// the flag name is overridden, but the viper key path stays app.id
+	os.Args = []string{"app", "--customname", "custom-val"}
+	c := &nestedFlagConf{}
+	err := NewConfReader("nestedflag").WithSearchDirs(t.TempDir()).Read(c)
+	if assert.NoError(t, err) {
+		assert.Equal(t, "custom-val", c.App.Id)
+	}
+}
+
+func Test_TomlConfigFile(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	assert.NoError(t, os.WriteFile(filepath.Join(dir, "tomlconf.toml"), []byte("val = \"fromToml\"\n"), 0644))
+
+	c := &precConf{}
+	err := NewConfReader("tomlconf").WithSearchDirs(dir).Read(c)
+	if assert.NoError(t, err) {
+		assert.Equal(t, "fromToml", c.Val)
+	}
+}
+
+func Test_MultipleSearchDirs(t *testing.T) {
+	dirWith := func(val string) string {
+		dir := t.TempDir()
+		assert.NoError(t, os.WriteFile(filepath.Join(dir, "multidir.json"), []byte(`{"val":"`+val+`"}`), 0644))
+		return dir
+	}
+	read := func(dirs ...string) string {
+		resetFlags()
+		c := &precConf{}
+		assert.NoError(t, NewConfReader("multidir").WithSearchDirs(dirs...).Read(c))
+		return c.Val
+	}
+
+	t.Run("fileInBothDirsFirstWins", func(t *testing.T) {
+		assert.Equal(t, "a", read(dirWith("a"), dirWith("b")))
+	})
+
+	t.Run("fileOnlyInSecondDir", func(t *testing.T) {
+		assert.Equal(t, "b", read(t.TempDir(), dirWith("b")))
+	})
+}
+
+// note: a []byte field cannot take a plain string from env vars or the config
+// file — viper's weak-slice hook splits the string and each element fails to
+// parse as uint8. What works is a comma-separated list of byte values
+// (see Test_BytesFromEnvVarStringFails). base64 only applies to the --bytes
+// flag, which pflag decodes itself.
+func Test_AllTypesEnvVars(t *testing.T) {
+	resetFlags()
+	t.Setenv("BOOL", "true")
+	t.Setenv("INT", "5")
+	t.Setenv("INT8", "5")
+	t.Setenv("INT16", "5")
+	t.Setenv("INT32", "5")
+	t.Setenv("INT64", "5")
+	t.Setenv("UINT", "5")
+	t.Setenv("UINT8", "5")
+	t.Setenv("UINT16", "5")
+	t.Setenv("UINT32", "5")
+	t.Setenv("UINT64", "5")
+	t.Setenv("FLOAT32", "1.5")
+	t.Setenv("FLOAT64", "1.5")
+	t.Setenv("STRING", "fromEnv")
+	// comma-separated byte values, decoding to []byte("test")
+	t.Setenv("BYTES", "116,101,115,116")
+	t.Setenv("DURATION", "1m")
+	t.Setenv("SLICE", "a,b")
+
+	cf := &AllTypes{}
+	err := NewConfReader("all-types-env").WithSearchDirs(t.TempDir()).Read(cf)
+	if assert.NoError(t, err) {
+		assert.Equal(t, true, cf.Bool)
+		assert.Equal(t, 5, cf.Int)
+		assert.Equal(t, int8(5), cf.Int8)
+		assert.Equal(t, int16(5), cf.Int16)
+		assert.Equal(t, int32(5), cf.Int32)
+		assert.Equal(t, int64(5), cf.Int64)
+		assert.Equal(t, uint(5), cf.Uint)
+		assert.Equal(t, uint8(5), cf.Uint8)
+		assert.Equal(t, uint16(5), cf.Uint16)
+		assert.Equal(t, uint32(5), cf.Uint32)
+		assert.Equal(t, uint64(5), cf.Uint64)
+		assert.Equal(t, float32(1.5), cf.Float32)
+		assert.Equal(t, 1.5, cf.Float64)
+		assert.Equal(t, "fromEnv", cf.String)
+		assert.Equal(t, []byte("test"), cf.Bytes)
+		assert.Equal(t, 1*time.Minute, cf.Duration)
+		assert.Equal(t, []string{"a", "b"}, cf.Slice)
+	}
+}
+
+func Test_AllTypesConfigFile(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	yaml := `
+bool: true
+int: 5
+int8: 5
+int16: 5
+int32: 5
+int64: 5
+uint: 5
+uint8: 5
+uint16: 5
+uint32: 5
+uint64: 5
+float32: 1.5
+float64: 1.5
+string: fromFile
+bytes: [116, 101, 115, 116]
+duration: 1m
+slice:
+  - a
+  - b
+`
+	assert.NoError(t, os.WriteFile(filepath.Join(dir, "all-types-file.yaml"), []byte(yaml), 0644))
+
+	cf := &AllTypes{}
+	err := NewConfReader("all-types-file").WithSearchDirs(dir).Read(cf)
+	if assert.NoError(t, err) {
+		assert.Equal(t, true, cf.Bool)
+		assert.Equal(t, 5, cf.Int)
+		assert.Equal(t, int8(5), cf.Int8)
+		assert.Equal(t, int16(5), cf.Int16)
+		assert.Equal(t, int32(5), cf.Int32)
+		assert.Equal(t, int64(5), cf.Int64)
+		assert.Equal(t, uint(5), cf.Uint)
+		assert.Equal(t, uint8(5), cf.Uint8)
+		assert.Equal(t, uint16(5), cf.Uint16)
+		assert.Equal(t, uint32(5), cf.Uint32)
+		assert.Equal(t, uint64(5), cf.Uint64)
+		assert.Equal(t, float32(1.5), cf.Float32)
+		assert.Equal(t, 1.5, cf.Float64)
+		assert.Equal(t, "fromFile", cf.String)
+		assert.Equal(t, []byte("test"), cf.Bytes)
+		assert.Equal(t, 1*time.Minute, cf.Duration)
+		assert.Equal(t, []string{"a", "b"}, cf.Slice)
+	}
+}
+
+func Test_BytesFromEnvVarStringFails(t *testing.T) {
+	resetFlags()
+	t.Setenv("BYTES", "test")
+
+	c := &struct {
+		Bytes []byte
+	}{}
+	err := NewConfReader("bytes-str").WithSearchDirs(t.TempDir()).Read(c)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "cannot parse value as 'uint8'")
+	}
+}
+
+func Test_CommaSeparatedSliceFlag(t *testing.T) {
+	resetFlags()
+	os.Args = []string{"app", "--slice=a,b"}
+
+	cfg := &SliceConf{}
+	err := NewConfReader("slice-comma").WithSearchDirs(t.TempDir()).Read(cfg)
+	if assert.NoError(t, err) {
+		assert.Equal(t, []string{"a", "b"}, cfg.Slice)
+	}
 }
