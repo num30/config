@@ -268,7 +268,7 @@ func Test_Validation(t *testing.T) {
 	})
 
 	t.Run("passes", func(t *testing.T) {
-				resetFlags()
+		resetFlags()
 		t.Setenv("HOST", "localhost")
 		err := reader.Read(cf)
 		if assert.NoError(t, err) {
