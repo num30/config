@@ -1,8 +1,8 @@
 package config
 
 import (
-	"encoding/json"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -154,7 +154,7 @@ func walkEnv(v reflect.Value, path []string, prefix string, res map[string]any, 
 			name := f.Name
 			if tv, ok := f.Tag.Lookup("mapstructure"); ok {
 				tagName, opts, hasOpts := strings.Cut(tv, ",")
-				if hasOpts && tagName == "-" {
+				if tagName == "-" {
 					continue
 				}
 				if hasOpts && strings.Contains(opts, "squash") {

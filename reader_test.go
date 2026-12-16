@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -105,4 +106,104 @@ func Test_WatchAtomicRename(t *testing.T) {
 		defer mutex.RUnlock()
 		return c.Name == "two"
 	}))
+}
+
+func Test_LoadConfigFileErrors(t *testing.T) {
+	_, err := loadConfigFile(filepath.Join(t.TempDir(), "missing.json"))
+	assert.Error(t, err)
+
+	dir := t.TempDir()
+	writeConf(t, dir, "fmt.txt", "name = n")
+	_, err = loadConfigFile(filepath.Join(dir, "fmt.txt"))
+	assert.ErrorContains(t, err, "unsupported config type")
+}
+
+func Test_LowerValueAnyMap(t *testing.T) {
+	in := map[any]any{
+		"KEY": map[any]any{"Sub": []any{map[any]any{"X": "1"}}},
+	}
+	out, ok := lowerValue(in).(map[string]any)
+	if assert.True(t, ok) {
+		sub, ok := out["key"].(map[string]any)
+		if assert.True(t, ok) {
+			list, ok := sub["sub"].([]any)
+			if assert.True(t, ok) && assert.Len(t, list, 1) {
+				nested, ok := list[0].(map[string]any)
+				if assert.True(t, ok) {
+					assert.Equal(t, "1", nested["x"])
+				}
+			}
+		}
+	}
+}
+
+// tagConf exercises the mapstructure tag handling in walkEnv.
+type tagConf struct {
+	Skipped  string `mapstructure:"-"`
+	Renamed  string `mapstructure:"ren"`
+	unexpred string
+	Extra    any
+}
+
+func Test_CollectEnvTags(t *testing.T) {
+	resetFlags()
+	t.Setenv("REN", "val")
+	t.Setenv("UNEXPRED", "no")
+	t.Setenv("EXTRA", "x")
+	c := &tagConf{}
+	dir := t.TempDir()
+	writeConf(t, dir, "tag.yaml", "ren: file\n")
+	assert.NoError(t, NewConfReader("tag").WithSearchDirs(dir).Read(c))
+	assert.Equal(t, "val", c.Renamed) // env var under the renamed key wins over the file
+	assert.Empty(t, c.Skipped)        // mapstructure:"-" fields are not env-bound
+	assert.Empty(t, c.unexpred)       // unexported fields are not env-bound
+	assert.Equal(t, "x", c.Extra)     // nil interface fields are still env-bindable
+}
+
+func Test_BindEnvNoPath(t *testing.T) {
+	assert.Empty(t, collectEnv(nil, ""))
+}
+
+func Test_CollectEnvDepthLimit(t *testing.T) {
+	// A struct nested deeper than maxEnvWalkDepth must not recurse forever.
+	st := reflect.TypeFor[string]()
+	for range 20 {
+		st = reflect.StructOf([]reflect.StructField{{Name: "N", Type: reflect.PointerTo(st)}})
+	}
+	assert.Empty(t, collectEnv(reflect.New(st).Interface(), ""))
+}
+
+func Test_EmptyStringBecomesEmptySlice(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	writeConf(t, dir, "fmt.yaml", "tags: \"\"\n")
+	c := readFmt(t, dir)
+	assert.Equal(t, []string{}, c.Tags)
+}
+
+func Test_DecodeIntoBadResult(t *testing.T) {
+	assert.Error(t, decodeInto(map[string]any{}, nil))
+}
+
+func Test_WatchNoConfigFile(t *testing.T) {
+	resetFlags()
+	c := &fmtConf{}
+	r := NewConfReader("no-such-config-anywhere")
+	assert.NoError(t, r.Read(c))
+	mutex := r.Watch() // falls back to $HOME and ./.; file not found must be logged, not panic
+	assert.NotNil(t, mutex)
+}
+
+func Test_WatchNoHomeDir(t *testing.T) {
+	resetFlags()
+	c := &fmtConf{}
+	r := NewConfReader("no-such-config-anywhere")
+	assert.NoError(t, r.Read(c))
+	t.Setenv("HOME", "")
+	mutex := r.Watch() // cannot resolve the home dir; must log and return, not panic
+	assert.NotNil(t, mutex)
+}
+
+func Test_WatchConfigFileMissingDir(t *testing.T) {
+	watchConfigFile(filepath.Join(t.TempDir(), "gone", "cfg.json"), func() {})
 }
