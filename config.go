@@ -9,12 +9,9 @@ import (
 	"sync"
 
 	"github.com/creasty/defaults"
-	"github.com/fsnotify/fsnotify"
 	"github.com/go-playground/validator/v10"
-	"github.com/iamolegga/enviper"
 	"github.com/pkg/errors"
 	"github.com/spf13/pflag"
-	"github.com/spf13/viper"
 )
 
 /*
@@ -38,7 +35,6 @@ nested:
 	foo: bar
 */
 type ConfReader struct {
-	viper        *enviper.Enviper
 	configName   string
 	configDirs   []string
 	envVarPrefix string
@@ -52,7 +48,6 @@ type ConfReader struct {
 // configName is a name of config file name without extension and evn vars prefix
 func NewConfReader(configName string) *ConfReader {
 	return &ConfReader{
-		viper:        enviper.New(viper.New()),
 		configName:   configName,
 		envVarPrefix: "",
 	}
@@ -80,32 +75,10 @@ func (c *ConfReader) read(configStruct interface{}, args []string) error {
 		return errors.Wrap(err, "failed to set default values")
 	}
 
-	// jww.SetLogThreshold(jww.LevelTrace)
-	// jww.SetStdoutThreshold(jww.LevelTrace)
-
-	c.viper.SetConfigFile(c.configName)
-
-	if len(c.configDirs) == 0 {
-		// Find home directory.
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		// Search config in home directory (without extension).
-		c.viper.AddConfigPath(home)
-		c.viper.AddConfigPath("./")
-	} else {
-		for _, path := range c.configDirs {
-			c.viper.AddConfigPath(path)
-		}
-	}
-	c.viper.SetConfigName(c.configName)
-	c.viper.SetEnvPrefix(c.envVarPrefix)
-
 	// Bind flags
-	c.flagsBinding(configStruct, args)
+	overrides, explicitEnv := c.flagsBinding(configStruct, args)
 
-	err := c.viper.Unmarshal(configStruct)
+	err := c.unmarshal(configStruct, overrides, explicitEnv)
 	if err != nil {
 		return errors.Wrap(err, "failed to unmarshal struct")
 	}
@@ -121,14 +94,18 @@ func (c *ConfReader) read(configStruct interface{}, args []string) error {
 	return nil
 }
 
-func (c *ConfReader) flagsBinding(conf interface{}, args []string) {
+// flagsBinding parses command line flags. It returns the values of the flags that were set (as a nested map)
+// and the env var names set by the envvar tag, keyed by the dotted field path.
+func (c *ConfReader) flagsBinding(conf interface{}, args []string) (map[string]any, map[string]string) {
+	overrides := map[string]any{}
+	explicitEnv := map[string]string{}
 	t := reflect.TypeOf(conf)
 	tagsInfo := map[string]*flagInfo{}
 	tagsInfo = c.dumpStruct(t, "", tagsInfo)
 
 	var flags = pflag.NewFlagSet(args[0], pflag.ExitOnError)
 
-	for _, v := range tagsInfo {
+	for k, v := range tagsInfo {
 		switch v.Type.Kind() {
 		case reflect.String:
 			flags.String(v.Name, v.DefaultVal, v.Usage)
@@ -185,8 +162,7 @@ func (c *ConfReader) flagsBinding(conf interface{}, args []string) {
 		}
 
 		if v.EnvVar != "" {
-			// BindEnv only fails when called without arguments, and we always pass two
-			_ = c.viper.BindEnv(v.Name, v.EnvVar)
+			explicitEnv[k] = v.EnvVar
 		}
 	}
 
@@ -200,17 +176,18 @@ func (c *ConfReader) flagsBinding(conf interface{}, args []string) {
 				if v.Type.String() == "[]uint8" {
 					// the flag value was already decoded by pflag and String() re-encodes it, so this cannot fail
 					b, _ := base64.StdEncoding.DecodeString(f.Value.String())
-					c.viper.Set(k, b)
+					setPath(overrides, strings.Split(k, "."), b)
 				} else {
-					c.viper.Set(k, f.Value.(pflag.SliceValue).GetSlice())
+					setPath(overrides, strings.Split(k, "."), f.Value.(pflag.SliceValue).GetSlice())
 				}
 
 			} else {
-				c.viper.Set(k, f.Value)
+				setPath(overrides, strings.Split(k, "."), f.Value.String())
 			}
 		}
 
 	}
+	return overrides, explicitEnv
 }
 
 type flagInfo struct {
@@ -305,15 +282,26 @@ func (c *ConfReader) Watch() *sync.RWMutex {
 	rwmutex := &sync.RWMutex{}
 	configStruct, args := c.configStruct, c.args
 
-	c.viper.WatchConfig()
-	c.viper.OnConfigChange(func(e fsnotify.Event) {
+	dirs := c.configDirs
+	if len(dirs) == 0 {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			log.Printf("failed to watch config: %s\n", err)
+			return rwmutex
+		}
+		dirs = []string{home, "./"}
+	}
+	file := findConfigFile(c.configName, dirs)
+	if file == "" {
+		log.Printf("failed to watch config: config file %q not found\n", c.configName)
+		return rwmutex
+	}
+	watchConfigFile(file, func() {
 		rwmutex.Lock()
 		defer rwmutex.Unlock()
-		err := c.read(configStruct, args)
-		if err != nil {
+		if err := c.read(configStruct, args); err != nil {
 			log.Printf("failed to reload config: %s\n", err)
 		}
-
 	})
 	return rwmutex
 }

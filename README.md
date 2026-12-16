@@ -93,7 +93,7 @@ db:
 
 #### Format
 
-Config file type could be any type supported by  [viper](https://github.com/spf13/viper#reading-config-files): JSON, TOML, YAML, HCL, INI, envfile and Java Properties files.
+Supported config file formats: JSON (`.json`), TOML (`.toml`), YAML (`.yaml`, `.yml`) and dotenv (`.dotenv`, `.env`). If several files with the same name exist, the first one in this order is used.
 
 ### Environment Variables :package:
 
@@ -156,7 +156,6 @@ For full list of validation tag refer to [validator](https://github.com/go-playg
 We love help! Contribute by forking the repo and opening a pull requests or by creating an issue.
 
 ## Credits :star:
-This package is based [Viper](https://github.com/spf13/viper)
 Special thanks:
-- [enviper](https://github.com/iamolegga/enviper) for making environment variables work with viper
+- [Viper](https://github.com/spf13/viper) and [enviper](https://github.com/iamolegga/enviper), which this package was originally built on
 - [defaults](https://github.com/creasty/defaults) for making default values work with structures
